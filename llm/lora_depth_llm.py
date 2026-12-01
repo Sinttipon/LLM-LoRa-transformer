@@ -151,8 +151,13 @@ def count_params(model):
 
 @torch.no_grad()
 def evaluate(model, items, tok, device, batch_size):
-    """accuracy и средний NLL правильного ответа; предсказание = argmax log p(ответ | промпт)."""
+    """accuracy и средний NLL правильного ответа; предсказание = argmax log p(ответ | промпт).
+
+    Экономия памяти: полные логиты [batch, длина, 151k словаря] на T4 не помещаются (OOM),
+    поэтому прогоняем только тело модели, а lm_head применяем лишь к позициям токенов ответа.
+    """
     model.eval()
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model  # LoRA уже встроена в слои
     correct, nll_sum = 0, 0.0
     for i in range(0, len(items), batch_size):
         chunk = items[i:i + batch_size]
@@ -162,17 +167,21 @@ def evaluate(model, items, tok, device, batch_size):
             masks = [[0] * len(b["prompt"]) + [1] * len(b["answers"][lab]) for b in chunk]
             ids, att, labs = pad_batch(seqs, masks, tok.pad_token_id)
             ids, att, labs = ids.to(device), att.to(device), labs.to(device)
-            with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-                logits = model(input_ids=ids, attention_mask=att).logits.float()
-            logp = torch.log_softmax(logits[:, :-1], -1)
             tgt = labs[:, 1:]
-            m = tgt != -100
-            tok_lp = logp.gather(-1, tgt.clamp(min=0).unsqueeze(-1)).squeeze(-1) * m
-            scores.append(tok_lp.sum(-1))          # log p(весь ответ | промпт)
+            m = tgt != -100                                  # позиции, предсказывающие токены ответа
+            with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
+                h = base.model(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
+                logits = base.lm_head(h[m]).float()          # [число токенов ответа, словарь]
+            tok_lp = torch.log_softmax(logits, -1).gather(-1, tgt[m].unsqueeze(-1)).squeeze(-1)
+            rows = m.nonzero()[:, 0]
+            s = torch.zeros(len(chunk), device=device).index_add_(0, rows, tok_lp)
+            scores.append(s)                                 # log p(весь ответ | промпт)
         scores = torch.stack(scores, -1)           # [batch, 2]
         y = torch.tensor([b["label"] for b in chunk], device=device)
         correct += (scores.argmax(-1) == y).sum().item()
         nll_sum += -scores.gather(-1, y.unsqueeze(-1)).sum().item()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return correct / len(items), nll_sum / len(items)
 
 

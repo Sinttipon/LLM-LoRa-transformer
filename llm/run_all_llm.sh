@@ -1,6 +1,7 @@
 #!/bin/bash
 # Сетка эксперимента на LLM: zero-shot (1 раз, детерминирован) +
 # 3 seed x (LoRA last 25/50/75/100%, LoRA first 50%, full fine-tuning)
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 MODEL=${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}
 OUT=${OUT:-results_llm/results.csv}
 EXTRA="--skip_existing ${EXTRA:-}"
