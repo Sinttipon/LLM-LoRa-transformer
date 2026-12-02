@@ -25,7 +25,6 @@ import urllib.request
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import LoraConfig, get_peft_model
 
@@ -149,15 +148,25 @@ def count_params(model):
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+def answer_logits(model, ids, att, labs):
+    """Логиты только на позициях, предсказывающих токены ответа.
+
+    Полные логиты [batch, длина, 151k словаря] занимают гигабайты и съедают ~четверть
+    вычислений (lm_head = 136M параметров), а нужны лишь 2 позиции на пример. Поэтому
+    прогоняем тело модели и применяем lm_head только к этим позициям. Результат (loss,
+    log p ответа) тот же, что при обычном model(...).logits.
+    """
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model  # LoRA уже встроена в слои
+    h = base.model(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
+    tgt = labs[:, 1:]
+    m = tgt != -100
+    return base.lm_head(h[m]).float(), tgt[m], m
+
+
 @torch.no_grad()
 def evaluate(model, items, tok, device, batch_size):
-    """accuracy и средний NLL правильного ответа; предсказание = argmax log p(ответ | промпт).
-
-    Экономия памяти: полные логиты [batch, длина, 151k словаря] на T4 не помещаются (OOM),
-    поэтому прогоняем только тело модели, а lm_head применяем лишь к позициям токенов ответа.
-    """
+    """accuracy и средний NLL правильного ответа; предсказание = argmax log p(ответ | промпт)."""
     model.eval()
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model  # LoRA уже встроена в слои
     correct, nll_sum = 0, 0.0
     for i in range(0, len(items), batch_size):
         chunk = items[i:i + batch_size]
@@ -167,15 +176,11 @@ def evaluate(model, items, tok, device, batch_size):
             masks = [[0] * len(b["prompt"]) + [1] * len(b["answers"][lab]) for b in chunk]
             ids, att, labs = pad_batch(seqs, masks, tok.pad_token_id)
             ids, att, labs = ids.to(device), att.to(device), labs.to(device)
-            tgt = labs[:, 1:]
-            m = tgt != -100                                  # позиции, предсказывающие токены ответа
             with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-                h = base.model(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
-                logits = base.lm_head(h[m]).float()          # [число токенов ответа, словарь]
-            tok_lp = torch.log_softmax(logits, -1).gather(-1, tgt[m].unsqueeze(-1)).squeeze(-1)
+                logits, tgt, m = answer_logits(model, ids, att, labs)
+            tok_lp = torch.log_softmax(logits, -1).gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
             rows = m.nonzero()[:, 0]
-            s = torch.zeros(len(chunk), device=device).index_add_(0, rows, tok_lp)
-            scores.append(s)                                 # log p(весь ответ | промпт)
+            scores.append(torch.zeros(len(chunk), device=device).index_add_(0, rows, tok_lp))  # log p(ответ | промпт)
         scores = torch.stack(scores, -1)           # [batch, 2]
         y = torch.tensor([b["label"] for b in chunk], device=device)
         correct += (scores.argmax(-1) == y).sum().item()
@@ -183,6 +188,34 @@ def evaluate(model, items, tok, device, batch_size):
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return correct / len(items), nll_sum / len(items)
+
+
+# ----------------------------------------------------------------------------- checkpoint
+def save_ckpt(path, model, opt, sched, scaler, state):
+    """Состояние запуска на диск (Drive): обучаемые веса, оптимизатор, RNG, прогресс."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    ck = {
+        "trainable": {n: p.detach().cpu() for n, p in model.named_parameters() if p.requires_grad},
+        "opt": opt.state_dict(), "sched": sched.state_dict(), "scaler": scaler.state_dict(),
+        "rng": {"torch": torch.get_rng_state(), "numpy": np.random.get_state(), "random": random.getstate(),
+                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+        **state,
+    }
+    torch.save(ck, path + ".tmp")
+    os.replace(path + ".tmp", path)   # атомарная замена: обрыв во время записи не портит старый чекпоинт
+
+
+def load_ckpt(path, model, opt, sched, scaler):
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    params = dict(model.named_parameters())
+    with torch.no_grad():
+        for n, t in ck["trainable"].items():
+            params[n].copy_(t)
+    opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"]); scaler.load_state_dict(ck["scaler"])
+    torch.set_rng_state(ck["rng"]["torch"]); np.random.set_state(ck["rng"]["numpy"]); random.setstate(ck["rng"]["random"])
+    if ck["rng"]["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(ck["rng"]["cuda"])
+    return ck
 
 
 # ----------------------------------------------------------------------------- main
@@ -204,6 +237,11 @@ def main():
     ap.add_argument("--data_dir", default="data/sst2")
     ap.add_argument("--out", default="results_llm/results.csv")
     ap.add_argument("--skip_existing", action="store_true", help="пропустить запуск, если он уже есть в --out")
+    ap.add_argument("--ckpt_minutes", type=float, default=5.0,
+                    help="как часто сохранять чекпоинт LoRA-запуска (минуты); 0 = не сохранять")
+    ap.add_argument("--ckpt_full", action="store_true",
+                    help="чекпоинты и для full fine-tuning (~6 ГБ на Drive за раз, медленно)")
+    ap.add_argument("--log_every", type=int, default=50, help="печатать прогресс каждые N шагов")
     args = ap.parse_args()
     if args.lr is None:
         args.lr = 1e-5 if args.mode == "full" else 2e-4
@@ -241,37 +279,67 @@ def main():
         best = {"dev_acc": dev_acc, "dev_nll": dev_nll, "test_acc": test_acc, "test_nll": test_nll, "best_epoch": 0}
         print(f"[zero-shot] dev_acc={dev_acc:.4f} test_acc={test_acc:.4f}", flush=True)
     else:
-        g = torch.Generator().manual_seed(args.seed)
-        dl = DataLoader(train, batch_size=args.batch_size, shuffle=True,
-                        collate_fn=train_collate(tok.pad_token_id), generator=g)
+        n_batches = (len(train) + args.batch_size - 1) // args.batch_size
+        collate = train_collate(tok.pad_token_id)
         params = [p for p in model.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0)
-        steps = args.epochs * len(dl)
+        steps = args.epochs * n_batches
         warm = int(0.06 * steps)
         sched = torch.optim.lr_scheduler.LambdaLR(
             opt, lambda s: (s + 1) / max(1, warm) if s < warm else max(0.0, (steps - s) / max(1, steps - warm)))
         scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-        best = {"dev_acc": -1}
-        for ep in range(1, args.epochs + 1):
+        best, step, tr_loss, elapsed0 = {"dev_acc": -1}, 0, 0.0, 0.0
+
+        # чекпоинт лежит рядом с results.csv (на Drive), имя = конфигурация запуска
+        run_id = f"{args.mode}_{args.position if args.mode == 'lora' else 'all'}_{args.fraction if args.mode == 'lora' else 1.0}_s{args.seed}"
+        ckpt = os.path.join(os.path.dirname(args.out) or ".", "ckpt", run_id + ".pt")
+        use_ckpt = args.ckpt_minutes > 0 and (args.mode == "lora" or args.ckpt_full)
+        if use_ckpt and os.path.exists(ckpt):
+            ck = load_ckpt(ckpt, model, opt, sched, scaler)
+            best, step, tr_loss, history, elapsed0 = ck["best"], ck["step"], ck["tr_loss"], ck["history"], ck["elapsed"]
+            print(f"[resume] {run_id}: продолжаю с шага {step}/{steps} (уже {elapsed0/60:.1f} мин)", flush=True)
+        t0 = time.time() - elapsed0
+        last_save = time.time()
+
+        while step < steps:
+            ep, k = step // n_batches + 1, step % n_batches
+            if k == 0:
+                tr_loss = 0.0
             model.train()
-            tr_loss = 0.0
-            for b in dl:
-                b = {k: v.to(device) for k, v in b.items()}
+            # порядок примеров эпохи зависит только от (seed, эпоха) -> после обрыва тот же порядок
+            perm = torch.randperm(len(train), generator=torch.Generator().manual_seed(args.seed * 1000 + ep)).tolist()
+            for k in range(k, n_batches):
+                b = collate([train[j] for j in perm[k * args.batch_size:(k + 1) * args.batch_size]])
+                b = {kk: v.to(device) for kk, v in b.items()}
                 with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-                    loss = model(**b).loss
+                    logits, tgt, _ = answer_logits(model, b["input_ids"], b["attention_mask"], b["labels"])
+                    loss = torch.nn.functional.cross_entropy(logits, tgt)  # = causal LM loss на токенах ответа
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 scaler.step(opt); scaler.update(); sched.step()
                 opt.zero_grad(set_to_none=True)
                 tr_loss += loss.item()
+                step += 1
+                if step % args.log_every == 0:
+                    el = time.time() - t0
+                    print(f"[step {step}/{steps}] ep {ep} loss={tr_loss/(k+1):.4f} "
+                          f"прошло {el/60:.1f} мин, осталось ~{el/step*(steps-step)/60:.1f} мин", flush=True)
+                if use_ckpt and time.time() - last_save > args.ckpt_minutes * 60 and step < steps:
+                    save_ckpt(ckpt, model, opt, sched, scaler, {"best": best, "step": step, "tr_loss": tr_loss,
+                                                                "history": history, "elapsed": time.time() - t0})
+                    last_save = time.time()
+            # конец эпохи: оценка на dev, выбор эпохи по dev, test только для лучшей
             dev_acc, dev_nll = evaluate(model, dev, tok, device, args.eval_batch_size)
-            history.append({"epoch": ep, "train_loss": tr_loss / len(dl), "dev_acc": dev_acc, "dev_nll": dev_nll})
-            print(f"[ep {ep}] train_loss={tr_loss/len(dl):.4f} dev_acc={dev_acc:.4f} dev_nll={dev_nll:.4f}", flush=True)
+            history.append({"epoch": ep, "train_loss": tr_loss / n_batches, "dev_acc": dev_acc, "dev_nll": dev_nll})
+            print(f"[ep {ep}] train_loss={tr_loss/n_batches:.4f} dev_acc={dev_acc:.4f} dev_nll={dev_nll:.4f}", flush=True)
             if dev_acc > best["dev_acc"]:
-                # эпоха выбирается по dev, test считается только для неё
                 test_acc, test_nll = evaluate(model, test, tok, device, args.eval_batch_size)
                 best = {"dev_acc": dev_acc, "dev_nll": dev_nll, "test_acc": test_acc, "test_nll": test_nll, "best_epoch": ep}
+            if use_ckpt and step < steps:
+                save_ckpt(ckpt, model, opt, sched, scaler, {"best": best, "step": step, "tr_loss": 0.0,
+                                                            "history": history, "elapsed": time.time() - t0})
+                last_save = time.time()
     train_time = time.time() - t0
     peak_mem = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
 
@@ -297,6 +365,8 @@ def main():
         if new:
             w.writeheader()
         w.writerow(row)
+    if args.mode != "zeroshot" and os.path.exists(ckpt):
+        os.remove(ckpt)   # запуск записан в CSV -> чекпоинт больше не нужен
 
 
 if __name__ == "__main__":
