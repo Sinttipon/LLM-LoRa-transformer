@@ -241,7 +241,8 @@ def main():
                     help="как часто сохранять чекпоинт LoRA-запуска (минуты); 0 = не сохранять")
     ap.add_argument("--ckpt_full", action="store_true",
                     help="чекпоинты и для full fine-tuning (~6 ГБ на Drive за раз, медленно)")
-    ap.add_argument("--log_every", type=int, default=50, help="печатать прогресс каждые N шагов")
+    ap.add_argument("--log_every", type=int, default=25, help="печатать прогресс каждые N шагов")
+    ap.add_argument("--allow_cpu", action="store_true", help="разрешить обучение без GPU (очень медленно)")
     args = ap.parse_args()
     if args.lr is None:
         args.lr = 1e-5 if args.mode == "full" else 2e-4
@@ -257,6 +258,11 @@ def main():
                     return
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu" and args.mode != "zeroshot" and not args.allow_cpu:
+        raise SystemExit("[error] GPU не найден: Runtime -> Change runtime type -> T4 GPU, затем перезапусти шаги 0-2. "
+                         "На CPU один запуск шёл бы часами.")
+    print(f"[start] {args.mode} {args.position if args.mode == 'lora' else ''} {args.fraction if args.mode == 'lora' else ''} "
+          f"seed={args.seed} на {torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}", flush=True)
 
     tok = AutoTokenizer.from_pretrained(args.model)
     if tok.pad_token is None:
